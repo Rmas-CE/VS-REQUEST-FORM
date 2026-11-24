@@ -325,7 +325,7 @@ const WAREHOUSES = Object.keys(WAREHOUSE_REGION).map(name=>({id:name, name, regi
 const REGIONS = [...new Set(Object.values(WAREHOUSE_REGION))].sort();
 /* Paired regions share warehouses: picking either region lists both regions' warehouses.
    The region itself (and its TS/store list) stays separate. */
-const SHARED_WAREHOUSE_REGIONS = [['WESTERN VISAYAS','CENTRAL VISAYAS'], ['NGMA','SGMA']];
+const SHARED_WAREHOUSE_REGIONS = [['WESTERN VISAYAS','CENTRAL VISAYAS'], ['NGMA','SGMA'], ['SOUTH MINDANAO','NORTH MINDANAO']];
 function warehousesForRegion(region){
   const group = SHARED_WAREHOUSE_REGIONS.find(g=>g.includes(region)) || [region];
   return WAREHOUSES.filter(w=>group.includes(w.region)).map(w=>w.id);
@@ -350,7 +350,7 @@ let STORE_LIST = [];           // [{id, name, tsId, region, dealer}]
 let STORES_BY_TS = new Map();  // tsName -> [store, ...] sorted
 const imageCache = {};         // code -> dataUrl, or null when the server has no picture
 const imageInFlight = new Set();
-let cart = [];                 // [{code, qty}]
+let cart = [];                 // [{code, wh, qty}] — each line keeps the warehouse it was added from
 let currentBU = 'AV', searchQuery = '';
 let selectedRegion = null, selectedWarehouseId = null, selectedTs = null, selectedStore = null;
 let selectedPurpose = null, purposeOtherText = '';
@@ -416,18 +416,23 @@ const cardObserver = ('IntersectionObserver' in window) ? new IntersectionObserv
 }, {rootMargin:'400px 0px'}) : null;
 
 /* ============================= CART HELPERS ============================= */
-function cartQtyFor(code){ const it = cart.find(c=>c.code===code); return it ? it.qty : 0; }
-// Sets the cart quantity of a POSM, never above what the selected warehouse has.
+/* Cart lines are per warehouse + POSM, so one cart can mix BUs and warehouses (all for the same store). */
+function cartKey(wh, code){ return wh+'|'+code; }
+function cartLine(code, wh){ wh = wh || selectedWarehouseId; return cart.find(c=>c.code===code && c.wh===wh); }
+function cartQtyFor(code, wh){ const it = cartLine(code, wh); return it ? it.qty : 0; }
+// Sets the cart quantity of a POSM from the selected warehouse, never above what that warehouse has.
 function setCartQty(code, qty){
-  const max = qtyFor(selectedWarehouseId, code);
+  const wh = selectedWarehouseId;
+  const max = qtyFor(wh, code);
   qty = Math.min(Math.max(0, qty), max);
-  const it = cart.find(c=>c.code===code);
-  if(qty === 0) cart = cart.filter(c=>c.code!==code);
+  const it = cartLine(code, wh);
+  if(qty === 0) cart = cart.filter(c=>c !== it);
   else if(it) it.qty = qty;
-  else cart.push({code, qty});
+  else cart.push({code, wh, qty});
   updateCartFab();
   return qty;
 }
+function cartWarehouses(){ return [...new Set(cart.map(c=>c.wh))]; }
 function updateCartFab(){
   $('cartBadge').textContent = cart.length;
   $('cartFab').classList.toggle('hidden', cart.length===0);
@@ -615,14 +620,16 @@ function renderCart(){
   }
   body.innerHTML = `
     <div class="checkout-summary">
-      <div>📍 <b>${esc(selectedRegion||'—')}</b> · ${esc(selectedWarehouseId||'— Warehouse not set —')}</div>
+      <div>📍 <b>${esc(selectedRegion||'—')}</b> · ${cartWarehouses().map(esc).join(', ')}</div>
       <div>👤 <b>${esc(selectedTs||'—')}</b> → ${esc(selectedStore||'—')}</div>
       <div>🎯 ${selectedPurpose ? esc(purposeText()) : '— Purpose not set —'}</div>
     </div>
-    ${cart.map(item=>{
+    ${cartWarehouses().map(wh=>`
+    <div style="font-size:12px;font-weight:800;color:var(--ink-soft);margin:12px 2px 6px;">🏬 ${esc(wh)}</div>
+    ${cart.filter(c=>c.wh===wh).map(item=>{
       const p = posmByCode(item.code), img = imageCache[item.code];
-      const avail = qtyFor(selectedWarehouseId, item.code), over = item.qty > avail;
-      return `<div class="cart-item" data-code="${esc(item.code)}"${over?' style="border-color:var(--danger);background:var(--danger-bg);"':''}>
+      const avail = qtyFor(item.wh, item.code), over = item.qty > avail;
+      return `<div class="cart-item" data-code="${esc(item.code)}" data-wh="${esc(item.wh)}"${over?' style="border-color:var(--danger);background:var(--danger-bg);"':''}>
         <div class="thumb" style="background:${buColor(p?p.bu:'')}">
           ${img ? `<img src="${img}" alt="">` : `<img style="display:none;" alt=""><span class="ph">${esc(initialsOf(item.code))}</span>`}
         </div>
@@ -638,29 +645,28 @@ function renderCart(){
         </div>
         <button class="remove-btn" data-remove aria-label="Remove">&times;</button>
       </div>`;
-    }).join('')}`;
+    }).join('')}`).join('')}`;
   loadImagesSoon(cart.map(c=>c.code));
   updateCheckoutState();
 }
 $('cartBody').addEventListener('click', e=>{
   const btn = e.target.closest('[data-cartstep],[data-remove]'); if(!btn) return;
-  const code = btn.closest('.cart-item').dataset.code;
-  const it = cart.find(c=>c.code===code); if(!it) return;
+  const row = btn.closest('.cart-item'), code = row.dataset.code, wh = row.dataset.wh;
+  const it = cartLine(code, wh); if(!it) return;
   if(btn.dataset.cartstep){
     const next = it.qty + Number(btn.dataset.cartstep);
     // "−" on an over-stock line drops it straight to what is available
-    if(next < 1) cart = cart.filter(c=>c.code!==code);
-    else it.qty = Math.min(next, Math.max(1, qtyFor(selectedWarehouseId, code)));
+    if(next < 1) cart = cart.filter(c=>c!==it);
+    else it.qty = Math.min(next, Math.max(1, qtyFor(wh, code)));
     updateCartFab();
   } else {
-    cart = cart.filter(c=>c.code!==code); updateCartFab();
+    cart = cart.filter(c=>c!==it); updateCartFab();
   }
   renderCart();
 });
 function checkoutProblem(){
   if(!cart.length) return 'Cart is empty';
-  if(!selectedWarehouseId) return 'Please select a warehouse.';
-  if(cart.some(c=>c.qty > qtyFor(selectedWarehouseId, c.code))) return 'Some items exceed the stock here.';
+  if(cart.some(c=>c.qty > qtyFor(c.wh, c.code))) return 'Some items exceed the stock here.';
   if(!selectedTs || !selectedStore) return 'Please select a TS and a store.';
   if(!selectedPurpose || (selectedPurpose==='Others' && !purposeOtherText.trim())) return 'Please select a purpose.';
   return '';
@@ -685,45 +691,57 @@ $('cartSubmitBtn').addEventListener('click', async ()=>{
   const btn = $('cartSubmitBtn');
   btn.disabled = true; btn.textContent = 'Submitting...';
   const created = todayStr();
-  const order = {
-    store: selectedStore, ts: selectedTs, warehouseId: selectedWarehouseId, purpose: purposeText(),
-    items: cart.map(c=>({id:uid('REQ'), posmCode:c.code, qty:c.qty}))
-  };
+  // One batch per warehouse (the server takes one warehouse per batch); same store, TS and purpose for all.
+  const batches = cartWarehouses().map(wh=>({
+    store: selectedStore, ts: selectedTs, warehouseId: wh, purpose: purposeText(),
+    items: cart.filter(c=>c.wh===wh).map(c=>({id:uid('REQ'), posmCode:c.code, qty:c.qty}))
+  }));
+  const done = [];
   try{
-    // No due date while For Sorting — the 7-day delivery due date starts when RMAS marks it For Delivery.
-    await apiPost('newRequestBatch', Object.assign({dateCreated: created, dueDate: '', createdBy: order.ts}, order));
-    renderSuccess(order);
+    for(const b of batches){
+      // No due date while For Sorting — the 7-day delivery due date starts when RMAS marks it For Delivery.
+      await apiPost('newRequestBatch', Object.assign({dateCreated: created, dueDate: '', createdBy: b.ts}, b));
+      done.push(b);
+    }
+    renderSuccess(done);
   }catch(e){
+    // Batches that already went through leave the cart, so a retry never sends them twice.
+    if(done.length){
+      const sent = new Set(done.map(b=>b.warehouseId));
+      cart = cart.filter(c=>!sent.has(c.wh)); updateCartFab();
+    }
+    const sentNote = done.length ? `\n\nAlready submitted: ${done.map(b=>b.warehouseId).join(', ')}. Only the remaining items are left in the cart.` : '';
     if(/not enough stock left/i.test(e.message)){
       // Another Trade Supervisor requested first — reload what is still free and show it in the cart.
       try{ await loadFormData(); renderBrowse(true); renderCart(); }catch(_){}
       updateCheckoutState();
-      alert(e.message + '\n\nThe cart now shows what is still available.');
+      alert(e.message + '\n\nThe cart now shows what is still available.' + sentNote);
       return;
     }
-    updateCheckoutState();
+    renderCart();
     alert(isKeyError(e.message)
-      ? 'This Request Form link is out of date. Please open the latest link from your Admin (it ends with ?key=…) and submit again.'
-      : 'Could not submit the cart. Please try again.\n\n' + e.message);
+      ? 'This Request Form link is out of date. Please open the latest link from your Admin (it ends with ?key=…) and submit again.' + sentNote
+      : 'Could not submit the cart. Please try again.\n\n' + e.message + sentNote);
   }
 });
 
 /* ============================= SUCCESS / ERROR / BOOT ============================= */
-function renderSuccess(order){
+function renderSuccess(batches){
   closeCart();
   cart = []; updateCartFab();
   $('filterBar').style.display = 'none';
-  const n = order.items.length;
+  const order = batches[0];
+  const items = batches.flatMap(b=>b.items), n = items.length;
   $('browseContent').innerHTML = `
     <div class="success-wrap">
       <div class="success-icon">✓</div>
       <h2>${n} ${plural(n,'item')} submitted!</h2>
       <p>Your ${n===1?'request is':'requests are'} now in "For Sorting" in the Inventory tool.</p>
       <div class="success-summary">
-        ${order.items.map(it=>{ const p = posmByCode(it.posmCode); return `<div class="row"><span>${esc(it.posmCode)} — ${esc(p?p.desc:'')}${p&&p.model?' ('+esc(p.model)+')':''}</span><b>${it.qty}</b></div>`; }).join('')}
+        ${batches.map(b=>`${batches.length>1?`<div class="row"><b>🏬 ${esc(b.warehouseId)}</b></div>`:''}${b.items.map(it=>{ const p = posmByCode(it.posmCode); return `<div class="row"><span>${esc(it.posmCode)} — ${esc(p?p.desc:'')}${p&&p.model?' ('+esc(p.model)+')':''}</span><b>${it.qty}</b></div>`; }).join('')}`).join('')}
       </div>
       <div style="font-size:12px;color:var(--ink-soft);margin-bottom:18px;text-align:left;">
-        <b>Store:</b> ${esc(order.store)}<br><b>Trade Supervisor:</b> ${esc(order.ts)}<br><b>Warehouse:</b> ${esc(order.warehouseId)}<br><b>Purpose:</b> ${esc(order.purpose)}
+        <b>Store:</b> ${esc(order.store)}<br><b>Trade Supervisor:</b> ${esc(order.ts)}<br><b>Warehouse:</b> ${esc(batches.map(b=>b.warehouseId).join(', '))}<br><b>Purpose:</b> ${esc(order.purpose)}
       </div>
       <button class="btn-submit" id="newOrderBtn">+ New Request</button>
     </div>`;
