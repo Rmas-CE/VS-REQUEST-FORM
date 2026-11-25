@@ -296,7 +296,6 @@ function plural(n, one, many){ return Number(n)===1 ? one : (many || one+'s'); }
 // Local (Philippine) calendar date — toISOString() would give yesterday's date before 8 AM.
 function ymd(d){ return d.getFullYear()+'-'+String(d.getMonth()+1).padStart(2,'0')+'-'+String(d.getDate()).padStart(2,'0'); }
 function todayStr(){ return ymd(new Date()); }
-function addDays(dateStr, n){ const [y,m,d] = dateStr.split('-').map(Number); return ymd(new Date(y, m-1, d+n)); }
 function uid(prefix){ return prefix+'-'+Math.random().toString(36).slice(2,10); }
 function debounce(fn, ms){ let t; return (...a)=>{ clearTimeout(t); t = setTimeout(()=>fn(...a), ms); }; }
 async function apiGet(params){
@@ -417,7 +416,6 @@ const cardObserver = ('IntersectionObserver' in window) ? new IntersectionObserv
 
 /* ============================= CART HELPERS ============================= */
 /* Cart lines are per warehouse + POSM, so one cart can mix BUs and warehouses (all for the same store). */
-function cartKey(wh, code){ return wh+'|'+code; }
 function cartLine(code, wh){ wh = wh || selectedWarehouseId; return cart.find(c=>c.code===code && c.wh===wh); }
 function cartQtyFor(code, wh){ const it = cartLine(code, wh); return it ? it.qty : 0; }
 // Sets the cart quantity of a POSM from the selected warehouse, never above what that warehouse has.
