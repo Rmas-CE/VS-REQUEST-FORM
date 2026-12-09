@@ -843,6 +843,9 @@ input,select,textarea{font-family:var(--font-ui);}
 .item .code{font-weight:700;font-size:13px;}
 .item .desc{font-size:11.5px;color:var(--ink-soft);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;}
 .item .sub{font-size:11px;color:var(--ink-faint);margin-top:2px;}
+.item .pimg{width:88px;height:88px;border-radius:10px;border:1px solid var(--line);background:#fff;flex-shrink:0;overflow:hidden;display:flex;align-items:center;justify-content:center;font-size:10px;color:var(--ink-faint);text-align:center;}
+.item .pimg img{width:100%;height:100%;object-fit:contain;}
+.more-btn{display:block;width:auto;margin:4px auto 16px;padding:10px 18px;background:var(--surface);color:var(--primary);border:1.5px solid var(--line);}
 .badge{display:inline-flex;align-items:center;gap:4px;padding:2px 8px;border-radius:20px;font-size:10.5px;font-weight:700;white-space:nowrap;}
 .b-need{background:var(--warning-bg);color:var(--warning);} .b-late{background:var(--danger-bg);color:var(--danger);}
 .b-review{background:var(--primary-tint);color:var(--primary-ink);} .b-ok{background:var(--success-bg);color:var(--success);}
@@ -1093,10 +1096,26 @@ function fmtDate(d){ if(!d) return ''; const x = new Date(String(d).slice(0,10)+
 function daysSince(d){ return Math.max(0, Math.round((new Date(META.today+'T00:00:00') - new Date(String(d).slice(0,10)+'T00:00:00'))/86400000)); }
 const needs = r => r.proofStatus==='none' || r.proofStatus==='rejected';
 
-async function load(){
-  const d = await apiGet({action:'getProofData'});
+/* The last list is kept on the phone, so the page shows it at once while the fresh list loads (STALE = true:
+   uploads wait until the fresh list is in). */
+const PROOF_STORE = 'rmas_proof_data_v1', PROOF_TTL = 3*86400000;
+let STALE = false;
+function applyProofData(d){
   REQS = d.requests || []; TS = d.tradeSupervisors || [];
   META = {proofGraceDays: 10, today: d.today || META.today, proofStartDate: d.proofStartDate || ''};
+}
+function loadCachedProofData(){
+  try{
+    const s = JSON.parse(localStorage.getItem(PROOF_STORE) || 'null');
+    if(s && s.d && Date.now() - s.t < PROOF_TTL){ applyProofData(s.d); return true; }
+  }catch(e){}
+  return false;
+}
+async function load(){
+  const d = await apiGet({action:'getProofData'});
+  applyProofData(d);
+  try{ localStorage.setItem(PROOF_STORE, JSON.stringify({t: Date.now(), d})); }
+  catch(e){ try{ localStorage.removeItem(PROOF_STORE); }catch(e2){} }
 }
 
 /* ============================= LIST ============================= */
@@ -1113,7 +1132,7 @@ function filtered(){
   return REQS.filter(r=> (fRegion==='all'||r.region===fRegion) && (fTs==='all'||r.ts===fTs) &&
     (!q || [r.store, r.posmCode, r.desc, r.id, r.ts].join(' ').toLowerCase().indexOf(q)!==-1));
 }
-function renderList(){
+function renderList(keepShown){
   const all = filtered();
   const need = all.filter(needs), done = all.filter(r=>!needs(r));
   root.getElementById('nNeed').textContent = need.length;
@@ -1129,9 +1148,37 @@ function renderList(){
   const order = Object.keys(groups).sort((a,b)=> tab==='need'
     ? String(groups[a].map(r=>r.dateDelivered).sort()[0]).localeCompare(String(groups[b].map(r=>r.dateDelivered).sort()[0]))
     : String(groups[b][0].proofAt).localeCompare(String(groups[a][0].proofAt)));
+  LIST = {groups, order, shown: keepShown ? Math.max(LIST.shown, PAGE_GROUPS) : PAGE_GROUPS};
   el.innerHTML = (tab==='need' ? `<div class="note">Tick the POSM you deployed, then upload the photo. One photo set can cover several items of the same store.</div>` : '') +
-    order.map(store=>{
-      const items = groups[store], f = items[0];
+    order.slice(0, LIST.shown).map(groupHtml).join('') + moreHtml();
+  afterListPaint(order.slice(0, LIST.shown));
+}
+/* Only a page of stores is drawn at a time (fast on phones); more are added as the TS scrolls down. */
+const PAGE_GROUPS = 25;
+let LIST = {groups:{}, order:[], shown:0};
+let moreObserver = null;
+function moreHtml(){
+  const left = LIST.order.length - LIST.shown;
+  return left > 0 ? `<button class="btn more-btn" data-more>Show more stores (${left} left)</button>` : '';
+}
+function showMore(){
+  const el = root.getElementById('list'), btn = el.querySelector('[data-more]');
+  const next = LIST.order.slice(LIST.shown, LIST.shown + PAGE_GROUPS);
+  if(!next.length) return;
+  LIST.shown += next.length;
+  if(btn) btn.remove();
+  el.insertAdjacentHTML('beforeend', next.map(groupHtml).join('') + moreHtml());
+  afterListPaint(next);
+}
+function afterListPaint(stores){
+  loadProofImages(stores.flatMap(s=>LIST.groups[s].map(r=>r.posmCode)));
+  const btn = root.getElementById('list').querySelector('[data-more]');
+  if(!btn || !('IntersectionObserver' in window)) return;
+  if(!moreObserver) moreObserver = new IntersectionObserver(es=>{ es.forEach(e=>{ if(e.isIntersecting){ moreObserver.unobserve(e.target); showMore(); } }); }, {rootMargin:'600px'});
+  moreObserver.observe(btn);
+}
+function groupHtml(store){
+      const items = LIST.groups[store], f = items[0];
       const sel = items.filter(r=>picked[r.id]).length;
       return `<div class="group">
         <div class="group-head"><div class="store">${esc(store)}</div><div class="meta">${esc(f.ts||'')} · ${esc(f.region||'')} · ${items.length} item${items.length!==1?'s':''}</div></div>
@@ -1145,17 +1192,66 @@ function renderList(){
             <div class="info"><div class="code">${esc(r.posmCode)} × ${r.qty}</div><div class="desc">${esc(r.desc)}</div>
               <div class="sub">${esc(r.id)} · Delivered ${fmtDate(r.dateDelivered)}${r.proofAt && tab==='done' ? ' · Uploaded '+fmtDate(r.proofAt)+(r.proofBy?' by '+esc(r.proofBy):'') : ''}</div>
               <div style="margin-top:4px;">${badge}</div>
-              ${r.rejectReason ? `<div class="reject-note">Reason: ${esc(r.rejectReason)}</div>` : ''}</div></label>`;
+              ${r.rejectReason ? `<div class="reject-note">Reason: ${esc(r.rejectReason)}</div>` : ''}</div>
+            <div class="pimg" data-pimg="${esc(r.posmCode)}">${posmImgHtml(r.posmCode)}</div></label>`;
         }).join('')}
-        ${tab==='need' ? `<div class="group-foot"><button class="btn" data-upload="${esc(store)}" ${sel?'':'disabled'}>📷 Upload proof${sel?' ('+sel+')':''}</button></div>` : ''}
+        ${tab==='need' ? `<div class="group-foot"><button class="btn" data-upload="${esc(store)}" ${sel&&!STALE?'':'disabled'}>${uploadLabel(sel)}</button></div>` : ''}
       </div>`;
-    }).join('');
 }
+/* POSM picture on each card, so the TS sees what to deploy. Shares imageCache / getImages with the Request Form.
+   Pictures are also kept on the phone for IMG_TTL so the next visit shows them at once. */
+const IMG_STORE = 'rmas_posm_imgs_v1', IMG_TTL = 7*86400000;
+(function(){
+  try{
+    const saved = JSON.parse(localStorage.getItem(IMG_STORE) || '{}'), now = Date.now();
+    Object.keys(saved).forEach(c=>{ const v = saved[c]; if(v && now - v[1] < IMG_TTL && !(c in imageCache)) imageCache[c] = v[0]; });
+  }catch(e){}
+})();
+const saveImagesSoon = debounce(()=>{
+  try{
+    const saved = JSON.parse(localStorage.getItem(IMG_STORE) || '{}'), now = Date.now();
+    Object.keys(imageCache).forEach(c=>{ const src = imageCache[c]; if(src && !saved[c]) saved[c] = [src, now]; });
+    Object.keys(saved).forEach(c=>{ if(now - saved[c][1] >= IMG_TTL) delete saved[c]; });
+    localStorage.setItem(IMG_STORE, JSON.stringify(saved));
+  }catch(e){ /* phone storage full: pictures simply load from the server next time */ }
+}, 1500);
+function posmImgHtml(code){
+  const src = imageCache[code];
+  if(src) return `<img src="${esc(src)}" alt="${esc(code)}" decoding="async">`;
+  return src === null ? 'No photo' : 'Loading…';
+}
+function paintProofImages(codes){
+  const set = new Set(codes);
+  root.querySelectorAll('[data-pimg]').forEach(el=>{ const c = el.dataset.pimg; if(set.has(c) && (c in imageCache)) el.innerHTML = posmImgHtml(c); });
+}
+/* Up to 3 requests at a time (each server call takes ~5 s however small), in screen order. */
+async function loadProofImages(codes){
+  const need = [...new Set(codes)].filter(c => c && !(c in imageCache) && !imageInFlight.has(c));
+  if(!need.length) return;
+  const parts = [];
+  for(let i=0;i<need.length;i+=40) parts.push(need.slice(i, i+40));
+  parts.forEach(p=>p.forEach(c=>imageInFlight.add(c)));
+  const worker = async ()=>{
+    while(parts.length){
+      const part = parts.shift();
+      try{
+        const data = await apiGet({action:'getImages', codes: part.join(',')});
+        const results = data.results || {};
+        part.forEach(c=>{ imageCache[c] = results[c] || null; });
+        saveImagesSoon();
+      }catch(e){ /* keep "Loading…"; retried on next render */ }
+      finally{ part.forEach(c=>imageInFlight.delete(c)); }
+      paintProofImages(part);
+    }
+  };
+  await Promise.all([worker(), worker(), worker()]);
+}
+function uploadLabel(sel){ return STALE ? 'Updating list…' : '📷 Upload proof' + (sel ? ' ('+sel+')' : ''); }
 function updateUploadButton(group){
   const btn = group.querySelector('[data-upload]'); if(!btn) return;
   const sel = group.querySelectorAll('[data-pick]:checked').length;
-  btn.disabled = !sel;
-  btn.textContent = '📷 Upload proof' + (sel ? ' ('+sel+')' : '');
+  btn.disabled = !sel || STALE;
+  btn.textContent = uploadLabel(sel);
 }
 
 /* ============================= UPLOAD ============================= */
@@ -1268,12 +1364,28 @@ let wired = false, loading = false;
 async function refresh(){
   if(loading || upload) return;          // never yank the list away mid-upload
   loading = true;
+  const hadList = REQS.length > 0;
+  if(!hadList && loadCachedProofData()){
+    STALE = true;
+    root.getElementById('filters').style.display = '';
+    renderFilters(); renderList();
+    wire();
+  }
   if(!REQS.length) root.getElementById('list').innerHTML = `<div class="center"><div class="spinner"></div><div style="color:var(--ink-faint);font-size:13px;">Loading delivered requests...</div></div>`;
   try{ await load(); }
-  catch(e){ loading = false; if(!REQS.length) showLoadError(e); return; }
+  catch(e){
+    loading = false;
+    if(STALE){ STALE = false; REQS = []; }     // never let anyone upload against an old list
+    if(!REQS.length) showLoadError(e);
+    return;
+  }
   loading = false;
+  const wasStale = STALE; STALE = false;
   root.getElementById('filters').style.display = '';
-  renderFilters(); renderList();
+  renderFilters(); renderList(hadList || wasStale);
+  wire();
+}
+function wire(){
   if(wired) return;
   wired = true;
   root.getElementById('fRegion').addEventListener('change', e=>{ fRegion = e.target.value; renderFilters(); renderList(); });
@@ -1286,7 +1398,10 @@ async function refresh(){
     if(cb.checked) picked[cb.dataset.pick] = true; else delete picked[cb.dataset.pick];
     updateUploadButton(cb.closest('.group'));
   });
-  list.addEventListener('click', e=>{ const b = e.target.closest('[data-upload]'); if(b) openUpload(b.dataset.upload); });
+  list.addEventListener('click', e=>{
+    if(e.target.closest('[data-more]')){ showMore(); return; }
+    const b = e.target.closest('[data-upload]'); if(b && !STALE) openUpload(b.dataset.upload);
+  });
   root.getElementById('sheetClose').addEventListener('click', closeUpload);
   root.getElementById('btnSubmit').addEventListener('click', submitUpload);
 }
